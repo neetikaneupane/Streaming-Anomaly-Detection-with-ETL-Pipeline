@@ -1,4 +1,5 @@
 import faust
+import hashlib
 import math
 import json
 import threading
@@ -14,6 +15,7 @@ STATE_WINDOW_COUNT = 10
 ANOMALY_ZSCORE_THRESHOLD = 3.0
 PROMETHEUS_PORT = 9090
 DEAD_LETTER_TOPIC = "dead-letter"
+SEEN_EVENT_IDS_LIMIT = 1000
 
 # ─── PROMETHEUS METRICS ───────────────────────────────────────
 FAUST_EVENTS_PROCESSED = Counter(
@@ -51,6 +53,11 @@ FAUST_DEAD_LETTERS_TOTAL = Counter(
     "faust_dead_letters_total",
     "Total events routed to the dead-letter topic",
     ["error_type"],
+)
+FAUST_DUPLICATES_SKIPPED = Counter(
+    "faust_duplicates_skipped_total",
+    "Total duplicate events skipped by event identity",
+    ["metric_name", "host"],
 )
 
 # Precision metrics
@@ -96,8 +103,11 @@ FAUST_WINDOW_ROLLOVERS = Counter(
     ["metric_name", "host"],
 )
 
-# Start Prometheus metrics HTTP server on port 9090 (daemon thread)
-threading.Thread(target=start_http_server, args=(PROMETHEUS_PORT,), daemon=True).start()
+def start_metrics_server():
+    """Start Prometheus metrics HTTP server on port 9090 (daemon thread)."""
+    threading.Thread(
+        target=start_http_server, args=(PROMETHEUS_PORT,), daemon=True
+    ).start()
 
 app = faust.App(
     "anomaly-detector",
@@ -173,6 +183,42 @@ def get_baseline(state: dict) -> dict | None:
     stddev = max(math.sqrt(weighted_var / total_weight), 0.001)
     return {"mean": round(mean, 4), "stddev": round(stddev, 4), "windows_used": len(history)}
 
+
+# ─── IDEMPOTENCY HELPERS ──────────────────────────
+def get_event_id(event: dict) -> str | None:
+    """Return a stable identity for an event.
+
+    Uses the producer-supplied event_id when present, otherwise falls back to a
+    deterministic fingerprint of the event's core fields so legacy events can
+    still be deduplicated across Kafka redeliveries.
+    """
+    event_id = event.get("event_id")
+    if event_id:
+        return str(event_id)
+
+    required = ("metric_name", "host", "event_timestamp", "value")
+    if not all(k in event for k in required):
+        return None
+
+    core = {k: event[k] for k in required}
+    canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), default=str)
+    return f"fp:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+def is_duplicate_event(state: dict, event_id: str | None) -> bool:
+    return event_id is not None and event_id in state.get("seen_event_ids", [])
+
+
+def remember_event_id(state: dict, event_id: str | None) -> None:
+    if event_id is None:
+        return
+    seen = state.setdefault("seen_event_ids", [])
+    if event_id in seen:
+        return
+    seen.append(event_id)
+    if len(seen) > SEEN_EVENT_IDS_LIMIT:
+        del seen[:-SEEN_EVENT_IDS_LIMIT]
+
 # ─── MAIN AGENT ───────────────────────────────────
 @app.agent(raw_metrics_topic)
 async def process_metrics(stream):
@@ -196,6 +242,14 @@ async def process_metrics(stream):
             window_start = get_window_start(event["event_timestamp"])
             window_end   = get_window_end(window_start)
 
+            # idempotency: skip events we've already processed (Kafka redelivery/replay)
+            state = dict(metric_states[metric_key])
+            event_id = get_event_id(event)
+            if is_duplicate_event(state, event_id):
+                FAUST_DUPLICATES_SKIPPED.labels(metric_name=metric_name, host=host).inc()
+                print(f"♻️ duplicate {metric_key:<30} event_id={event_id}")
+                continue
+
             # track unique state keys for precise cardinality
             if metric_key not in _seen_state_keys:
                 _seen_state_keys.add(metric_key)
@@ -207,12 +261,12 @@ async def process_metrics(stream):
                 FAUST_LATE_ARRIVALS.labels(metric_name=metric_name, host=host).inc()
 
             # detect window rollover for precision state tracking
-            prior_state = dict(metric_states[metric_key])
+            prior_state = dict(state)
             prior_window = prior_state.get("current_window_start")
 
-            # get state, update, persist
-            state = dict(metric_states[metric_key])
+            # update, remember identity, persist
             state = update_state(state, value, window_start)
+            remember_event_id(state, event_id)
             metric_states[metric_key] = state
 
             # count window rollovers (new window started for this metric:host)
@@ -294,4 +348,5 @@ async def process_metrics(stream):
                 pass
 
 if __name__ == "__main__":
+    start_metrics_server()
     app.main()
