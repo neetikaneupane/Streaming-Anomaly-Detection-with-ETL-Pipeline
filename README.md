@@ -47,10 +47,10 @@ A real-time streaming pipeline that ingests synthetic metrics, detects anomalies
 ```
 
 ### Flow
-1. **Producer** (`producer/producer.py`) emits synthetic metrics (`cpu_usage`, `api_latency`, `order_volume`) across 5 hosts with daily seasonality, Gaussian noise, injected spikes, and ~5% late arrivals.
-2. **Faust worker** (`faust_app/app.py`) consumes `raw-metrics`, maintains per `metric:host` windowed statistics in a RocksDB-backed state store, builds a weighted baseline from the last 10 windows, and flags events with `|z-score| > 3.0` as anomalies.
-3. **normal_sink** (`sinks/normal_sink.py`) writes non-anomalous events to MinIO as partitioned Parquet files.
-4. **anomaly_sink** (`sinks/anomaly_sink.py`) persists anomalous events to TimescaleDB (`anomaly_events` + `raw_metrics` flag).
+1. **Producer** (`producer/producer.py`) emits synthetic metrics (`cpu_usage`, `api_latency`, `order_volume`) across 5 hosts with daily seasonality, Gaussian noise, injected spikes, ~5% late arrivals, and a unique `event_id` per event for idempotent downstream processing.
+2. **Faust worker** (`faust_app/app.py`) consumes `raw-metrics`, maintains per `metric:host` windowed statistics in a RocksDB-backed state store, builds a weighted baseline from the last 10 windows, flags events with `|z-score| > 3.0` as anomalies, and skips already-seen `event_id`s so Kafka redeliveries do not double-count state.
+3. **normal_sink** (`sinks/normal_sink.py`) writes non-anomalous events to MinIO as partitioned Parquet files. Object keys are content-addressed, so retried batches overwrite the same object instead of creating duplicates.
+4. **anomaly_sink** (`sinks/anomaly_sink.py`) persists anomalous events to TimescaleDB (`anomaly_events` + `raw_metrics` flag) through the `processed_events` idempotency ledger, so replays do not insert duplicates.
 5. **Airflow DAGs** run on a schedule:
    - `etl_pipeline` (every 15 min) — extract Parquet from MinIO → clean/aggregate into 15-min summaries → load into `etl_metric_summaries` → archive processed files.
    - `data_quality_check` (every 30 min) — schema, null-rate, and value-range checks logged to `data_quality_log`.
@@ -139,7 +139,7 @@ It pulls live data from:
 
 ## Storage Layout
 
-**Kafka topics:** `raw-metrics`, `anomalies`, `normal-events`
+**Kafka topics:** `raw-metrics`, `anomalies`, `normal-events`, `dead-letter`
 
 **MinIO buckets:**
 - `normal-events` — incoming Parquet files (partitioned `year=…/month=…/day=…/hour=…`)
@@ -149,9 +149,10 @@ It pulls live data from:
 **TimescaleDB tables (`metrics_db`):**
 - `raw_metrics` — hypertable of all metrics, `is_anomaly` flag
 - `anomaly_events` — hypertable of detected anomalies with baseline/z-score context
-- `etl_metric_summaries` — 15-min aggregates written by the ETL DAG
+- `etl_metric_summaries` — 15-min aggregates written by the ETL DAG (unique per `time, metric_name, host`)
 - `data_quality_log` — quality check results
 - `anomaly_reports` — hourly anomaly rollups
+- `processed_events` — idempotency ledger of persisted anomaly `event_id`s
 - `anomaly_rate_5min` — continuous aggregate over `anomaly_events`
 
 ## Project Layout
@@ -170,13 +171,25 @@ It pulls live data from:
 ├── airflow/dags/               # Airflow DAGs (ETL, quality, reporting)
 ├── infra/timescale_init.sql    # TimescaleDB schema + policies
 ├── monitoring/                 # (reserved)
+├── tests/                      # unit + idempotency tests (stdlib unittest)
 └── docker-compose.yml          # full stack definition
 ```
 
 ## Configuration Notes
 
 - Anomaly detection: 60s windows, 30s grace for late arrivals, baseline over last 10 windows, z-score threshold `3.0` — all configurable in `faust_app/app.py`.
-- The Faust worker persists its state to the `rocksdb_data` volume (`anomaly-detector-data`), so it recovers window history across restarts.
+- The Faust worker persists its state to the `rocksdb_data` volume (`anomaly-detector-data`), so it recovers window history (and seen event IDs) across restarts.
+- Idempotency: producer events carry a UUID `event_id`; Faust skips duplicate IDs (last 1000 per `metric:host`); Kafka consumers commit offsets manually only after successful writes; anomaly sink dedups via `processed_events`; normal sink uses content-addressed Parquet keys; ETL load uses `WHERE NOT EXISTS` plus a unique index.
+
+## Tests
+
+Unit tests use only the standard library `unittest` runner and mock out Kafka, TimescaleDB, MinIO, and Airflow:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Coverage includes producer event generation, Faust window/baseline/anomaly logic + duplicate replay handling + dead-lettering, anomaly sink transactional/idempotent writes, normal sink deterministic Parquet keys, and ETL transform/load/archive idempotency.
 
 ## Prometheus Metrics
 
@@ -198,6 +211,8 @@ Each pipeline component exposes a Prometheus text-format metrics endpoint:
 - `faust_warmup_events_total{metric_name,host}` — events during warmup (no baseline yet)
 - `faust_late_arrivals_total{metric_name,host}` — late-arriving events
 - `faust_processing_errors_total{error_type}` — processing errors
+- `faust_dead_letters_total{error_type}` — events routed to the dead-letter topic
+- `faust_duplicates_skipped_total{metric_name,host}` — duplicate events skipped by identity
 - `faust_anomaly_by_direction_total{metric_name,host,direction}` — anomalies by direction (positive/negative z-score)
 - `faust_window_rollovers_total{metric_name,host}` — window rollover events
 
@@ -217,6 +232,7 @@ Each pipeline component exposes a Prometheus text-format metrics endpoint:
 - `anomaly_sink_consumed_total` — total consumed
 - `anomaly_sink_consumed_by_metric_total{metric_name,host}` — consumed by metric:host
 - `anomaly_sink_inserted_total` — total inserted into TimescaleDB
+- `anomaly_sink_duplicates_skipped_total` — duplicate anomaly events skipped
 - `anomaly_sink_db_latency_seconds` — DB commit latency per batch (histogram)
 - `anomaly_sink_batch_size` — events per DB commit batch (histogram)
 - `anomaly_sink_pending_batch` — events waiting in buffer (gauge)
