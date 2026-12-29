@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS etl_metric_summaries (
     processed_at    TIMESTAMPTZ         DEFAULT NOW()
 );
 SELECT create_hypertable('etl_metric_summaries', 'time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_etl_metric_summaries_time_metric_host
+    ON etl_metric_summaries (time, metric_name, host);
 
 -- TABLE 4: data_quality_log (written by Airflow DAG 2)
 CREATE TABLE IF NOT EXISTS data_quality_log (
@@ -69,6 +71,12 @@ CREATE TABLE IF NOT EXISTS anomaly_reports (
     report_window_hrs   INTEGER         DEFAULT 1
 );
 SELECT create_hypertable('anomaly_reports', 'report_time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE);
+
+-- TABLE 6: processed_events (idempotency ledger for anomaly_sink)
+CREATE TABLE IF NOT EXISTS processed_events (
+    event_id        TEXT                PRIMARY KEY,
+    processed_at    TIMESTAMPTZ         DEFAULT NOW()
+);
 
 -- CONTINUOUS AGGREGATE: 5-min anomaly rate
 CREATE MATERIALIZED VIEW IF NOT EXISTS anomaly_rate_5min
