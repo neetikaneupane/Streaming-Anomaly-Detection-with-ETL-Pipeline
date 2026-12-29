@@ -2,6 +2,7 @@ import json
 import time
 import random
 import math
+import uuid
 from datetime import datetime, timezone
 from kafka import KafkaProducer
 from faker import Faker
@@ -106,6 +107,7 @@ def build_event(metric_name: str, host: str, now: datetime) -> dict:
     event_ts, is_late = get_event_timestamp(now)
 
     return {
+        "event_id": uuid.uuid4().hex,     # stable identity for downstream idempotency
         "metric_name": metric_name,
         "host": host,
         "value": value,
