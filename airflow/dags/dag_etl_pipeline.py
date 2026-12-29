@@ -74,7 +74,7 @@ def transform(**context):
         print("No data to transform")
         return
 
-    df = pd.read_json(raw_json)
+    df = pd.read_json(io.StringIO(raw_json))
 
     # clean
     df = df.dropna(subset=["metric_name", "host", "value"])
@@ -95,6 +95,7 @@ def transform(**context):
         event_count = ("value", "count"),
     ).reset_index()
 
+    summary["stddev_value"] = summary["stddev_value"].fillna(0.0)  # single-event windows
     summary["anomaly_count"] = 0  # normal events — no anomalies
     summary["processed_at"]  = datetime.now(timezone.utc).isoformat()
 
@@ -105,25 +106,19 @@ def transform(**context):
     context["ti"].xcom_push(key="summary", value=summary.to_json())
 
 
-def load_to_timescale(**context):
-    """Load aggregated summaries into TimescaleDB."""
-    summary_json = context["ti"].xcom_pull(key="summary", task_ids="transform")
-    if not summary_json:
-        print("No summary to load")
-        return
-
-    summary = pd.read_json(summary_json)
-    summary["window"] = pd.to_datetime(summary["window"], utc=True)
-    conn = psycopg2.connect(**TIMESCALE_CONN)
-    cur  = conn.cursor()
-
+def load_summary_rows(cur, summary) -> int:
+    """Insert summary rows idempotently; returns number of newly inserted rows."""
     inserted = 0
     for _, row in summary.iterrows():
         cur.execute("""
             INSERT INTO etl_metric_summaries
                 (time, metric_name, host, avg_value, min_value, max_value,
                  stddev_value, event_count, anomaly_count, processed_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM etl_metric_summaries
+                WHERE time = %s AND metric_name = %s AND host = %s
+            )
             ON CONFLICT DO NOTHING
         """, (
             row["window"],
@@ -136,8 +131,28 @@ def load_to_timescale(**context):
             int(row["event_count"]),
             int(row["anomaly_count"]),
             row["processed_at"],
+            row["window"],
+            row["metric_name"],
+            row["host"],
         ))
-        inserted += 1
+        if cur.rowcount and cur.rowcount > 0:
+            inserted += cur.rowcount
+    return inserted
+
+
+def load_to_timescale(**context):
+    """Load aggregated summaries into TimescaleDB idempotently."""
+    summary_json = context["ti"].xcom_pull(key="summary", task_ids="transform")
+    if not summary_json:
+        print("No summary to load")
+        return
+
+    summary = pd.read_json(io.StringIO(summary_json))
+    summary["window"] = pd.to_datetime(summary["window"], utc=True)
+    conn = psycopg2.connect(**TIMESCALE_CONN)
+    cur  = conn.cursor()
+
+    inserted = load_summary_rows(cur, summary)
 
     conn.commit()
     conn.close()
