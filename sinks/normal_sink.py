@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import time
@@ -6,7 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import io
-from kafka import KafkaConsumer
+from kafka import KafkaConsumer, TopicPartition, OffsetAndMetadata
 from datetime import datetime, timezone
 from prometheus_client import start_http_server, Counter, Histogram, Gauge
 
@@ -60,8 +61,12 @@ NORMAL_SINK_PENDING_BATCH = Gauge(
     "Number of events currently waiting in the batch buffer",
 )
 
-# Start Prometheus metrics HTTP server on port 9102 (daemon thread)
-threading.Thread(target=start_http_server, args=(PROMETHEUS_PORT,), daemon=True).start()
+def start_metrics_server():
+    """Start Prometheus metrics HTTP server on port 9102 (daemon thread)."""
+    threading.Thread(
+        target=start_http_server, args=(PROMETHEUS_PORT,), daemon=True
+    ).start()
+
 
 def get_s3():
     return boto3.client(
@@ -71,13 +76,47 @@ def get_s3():
         aws_secret_access_key=MINIO_SECRET,
     )
 
+
+def _parse_ts(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def build_parquet_key(records: list) -> str:
+    """Deterministic object key so retried batches overwrite, not duplicate."""
+    ordered = sorted(
+        records,
+        key=lambda r: json.dumps(r, sort_keys=True, separators=(",", ":"), default=str),
+    )
+    canonical = json.dumps(ordered, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    timestamps = [
+        ts for ts in (_parse_ts(r.get("event_timestamp")) for r in records) if ts
+    ]
+    if timestamps:
+        partition_ts = min(timestamps)
+        prefix = (
+            f"year={partition_ts.year}/month={partition_ts.month:02d}/"
+            f"day={partition_ts.day:02d}/hour={partition_ts.hour:02d}"
+        )
+    else:
+        prefix = "year=unknown/month=unknown/day=unknown/hour=unknown"
+    return f"{prefix}/{digest}.parquet"
+
+
 def write_parquet(s3, records: list):
     df = pd.DataFrame(records)
     df["ingest_time"] = datetime.now(timezone.utc).isoformat()
 
-    # partition by date/hour
-    now = datetime.now(timezone.utc)
-    key = f"year={now.year}/month={now.month:02d}/day={now.day:02d}/hour={now.hour:02d}/{now.strftime('%H%M%S%f')}.parquet"
+    key = build_parquet_key(records)
 
     buf = io.BytesIO()
     table = pa.Table.from_pandas(df)
@@ -86,8 +125,23 @@ def write_parquet(s3, records: list):
 
     s3.put_object(Bucket=BUCKET, Key=key, Body=buf.getvalue())
     print(f"✅ Wrote {len(records)} records to s3://{BUCKET}/{key}")
+    return key
+
+
+def flush_batch(s3, batch: list):
+    """Write one batch idempotently and record metrics."""
+    start = time.perf_counter()
+    key = write_parquet(s3, batch)
+    write_latency = time.perf_counter() - start
+    NORMAL_SINK_PARQUET_LATENCY_SECONDS.observe(write_latency)
+    NORMAL_SINK_BATCH_SIZE.observe(len(batch))
+    NORMAL_SINK_PARQUET_WRITES.inc()
+    NORMAL_SINK_RECORDS_WRITTEN.inc(len(batch))
+    return key, write_latency
+
 
 def main():
+    start_metrics_server()
     print("Starting normal events sink → MinIO (Parquet)")
     s3 = get_s3()
 
@@ -96,15 +150,18 @@ def main():
         bootstrap_servers=KAFKA_BOOTSTRAP,
         group_id="normal-sink",
         auto_offset_reset="earliest",
+        enable_auto_commit=False,
     )
 
     batch = []
+    batch_offsets = {}
     last_flush = datetime.now(timezone.utc)
 
     print("Consuming normal-events topic...")
     for message in consumer:
         event = json.loads(message.value.decode("utf-8"))
         batch.append(event)
+        batch_offsets[(message.topic, message.partition)] = message.offset + 1
         NORMAL_SINK_CONSUMED.inc()
         NORMAL_SINK_CONSUMED_BY_METRIC.labels(
             metric_name=event["metric_name"], host=event["host"]
@@ -115,16 +172,15 @@ def main():
         elapsed = (now - last_flush).total_seconds()
 
         if len(batch) >= BATCH_SIZE or elapsed >= FLUSH_INTERVAL:
-            start = time.perf_counter()
             try:
-                write_parquet(s3, batch)
-                write_latency = time.perf_counter() - start
-                NORMAL_SINK_PARQUET_LATENCY_SECONDS.observe(write_latency)
-                NORMAL_SINK_BATCH_SIZE.observe(len(batch))
-                NORMAL_SINK_PARQUET_WRITES.inc()
-                NORMAL_SINK_RECORDS_WRITTEN.inc(len(batch))
+                _, write_latency = flush_batch(s3, batch)
+                consumer.commit(offsets={
+                    TopicPartition(topic, partition): OffsetAndMetadata(offset, "")
+                    for (topic, partition), offset in batch_offsets.items()
+                })
                 print(f"✅ Wrote {len(batch)} records to MinIO Parquet ({write_latency:.4f}s)")
                 batch = []
+                batch_offsets = {}
                 last_flush = now
                 NORMAL_SINK_PENDING_BATCH.set(0)
             except Exception as ex:
